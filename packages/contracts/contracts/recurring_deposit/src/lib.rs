@@ -139,12 +139,10 @@ impl RecurringDepositContract {
             panic_with_error!(&env, Error::InvalidAmount);
         }
 
-        // Check user doesn't exceed mandate limit
-        let user_mandates: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UserMandates(user.clone()))
-            .unwrap_or(Vec::new(&env));
+        // Check user doesn't exceed mandate limit. Only active mandates count:
+        // cancelled IDs written before cancel_mandate pruned the list are
+        // dropped here, so users already locked out recover on their next call.
+        let user_mandates = Self::load_active_mandate_ids(&env, &user);
 
         if user_mandates.len() >= MAX_MANDATES_PER_USER {
             panic_with_error!(&env, Error::ExceedsLimit);
@@ -325,6 +323,23 @@ impl RecurringDepositContract {
             .persistent()
             .set(&DataKey::Mandate(mandate_id), &mandate);
 
+        // Free the slot: UserMandates only tracks active mandates, so a
+        // cancelled mandate no longer counts toward MAX_MANDATES_PER_USER.
+        let key = DataKey::UserMandates(user.clone());
+        let mut user_mandates: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(&env));
+        if let Some(index) = user_mandates.first_index_of(mandate_id) {
+            user_mandates.remove(index);
+            if user_mandates.is_empty() {
+                env.storage().persistent().remove(&key);
+            } else {
+                env.storage().persistent().set(&key, &user_mandates);
+            }
+        }
+
         // Emit event — topics: (MANDATE, MDT_CANC, user)
         emit_event(
             &env,
@@ -390,27 +405,9 @@ impl RecurringDepositContract {
 
     /// Get user's active mandate IDs (bounded to `MAX_MANDATES_PER_USER`).
     pub fn get_user_mandates(env: Env, user: Address) -> Vec<u64> {
-        let user_mandates: Vec<u64> = env
-            .storage()
-            .persistent()
-            .get(&DataKey::UserMandates(user.clone()))
-            .unwrap_or(Vec::new(&env));
-
-        // Filter to only return active mandates
-        let mut active_mandates = Vec::new(&env);
-        for mandate_id in user_mandates.iter() {
-            if let Some(mandate) = env
-                .storage()
-                .persistent()
-                .get::<_, Mandate>(&DataKey::Mandate(mandate_id))
-            {
-                if mandate.is_active {
-                    active_mandates.push_back(mandate_id);
-                }
-            }
-        }
-
-        active_mandates
+        // Still filtered: lists written before cancel_mandate pruned them can
+        // hold cancelled IDs until the user's next create_mandate.
+        Self::load_active_mandate_ids(&env, &user)
     }
 
     /// Calculate the next timestamp at which a mandate may be executed.
@@ -502,5 +499,31 @@ impl RecurringDepositContract {
 
     pub fn version(env: Env) -> soroban_sdk::String {
         soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+}
+
+impl RecurringDepositContract {
+    /// The user's mandate IDs whose mandate is still active, in creation order.
+    fn load_active_mandate_ids(env: &Env, user: &Address) -> Vec<u64> {
+        let user_mandates: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::UserMandates(user.clone()))
+            .unwrap_or(Vec::new(env));
+
+        let mut active_mandates = Vec::new(env);
+        for mandate_id in user_mandates.iter() {
+            if let Some(mandate) = env
+                .storage()
+                .persistent()
+                .get::<_, Mandate>(&DataKey::Mandate(mandate_id))
+            {
+                if mandate.is_active {
+                    active_mandates.push_back(mandate_id);
+                }
+            }
+        }
+
+        active_mandates
     }
 }

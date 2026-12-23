@@ -1,7 +1,10 @@
 #![allow(clippy::module_inception)]
 #[cfg(test)]
 mod test {
-    use crate::{RecurringDepositContract, RecurringDepositContractClient};
+    use crate::{
+        DataKey, Mandate, RecurringDepositContract, RecurringDepositContractClient,
+        MAX_MANDATES_PER_USER,
+    };
     use nester_common::ContractError as Error;
     use nester_test_utils::harness::NesterHarness;
     use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Address, Env, InvokeError};
@@ -484,5 +487,169 @@ mod test {
             &5000i128,
         );
         assert_eq!(result, contract_err_u64(Error::InvalidAmount));
+    }
+    // -----------------------------------------------------------------------
+    // #1857: cancelled mandates must not count toward MAX_MANDATES_PER_USER
+    // -----------------------------------------------------------------------
+
+    fn create_hourly_mandate(
+        env: &Env,
+        client: &RecurringDepositContractClient<'static>,
+        user: &Address,
+        vault: &Address,
+        token: &Address,
+    ) -> u64 {
+        let start_time = env.ledger().timestamp();
+        client.create_mandate(
+            user,
+            vault,
+            token,
+            &1000i128,
+            &3600u64,
+            &start_time,
+            &(start_time + 10 * 3600),
+            &10000i128,
+        )
+    }
+
+    fn stored_user_mandates(
+        env: &Env,
+        contract_id: &Address,
+        user: &Address,
+    ) -> soroban_sdk::Vec<u64> {
+        env.as_contract(contract_id, || {
+            env.storage()
+                .persistent()
+                .get(&DataKey::UserMandates(user.clone()))
+                .unwrap_or(soroban_sdk::Vec::new(env))
+        })
+    }
+
+    #[test]
+    fn test_cancelled_mandates_do_not_count_toward_limit() {
+        let (env, _contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        let user = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let token = Address::generate(&env);
+
+        // Adjusting an Auto-save amount is cancel + create; do it 50 times.
+        for _ in 0..MAX_MANDATES_PER_USER {
+            let id = create_hourly_mandate(&env, &client, &user, &vault, &token);
+            client.cancel_mandate(&user, &id);
+        }
+        assert_eq!(client.get_user_mandates(&user).len(), 0);
+
+        // The user has 0 active mandates, so this must not hit ExceedsLimit.
+        let id = create_hourly_mandate(&env, &client, &user, &vault, &token);
+        assert_eq!(id, u64::from(MAX_MANDATES_PER_USER) + 1);
+        assert_eq!(client.get_user_mandates(&user), soroban_sdk::vec![&env, id]);
+    }
+
+    #[test]
+    fn test_active_mandate_limit_still_enforced() {
+        let (env, _contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        let user = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let token = Address::generate(&env);
+
+        let mut first = 0u64;
+        for i in 0..MAX_MANDATES_PER_USER {
+            let id = create_hourly_mandate(&env, &client, &user, &vault, &token);
+            if i == 0 {
+                first = id;
+            }
+        }
+        assert_eq!(client.get_user_mandates(&user).len(), MAX_MANDATES_PER_USER);
+
+        let start_time = env.ledger().timestamp();
+        let result = client.try_create_mandate(
+            &user,
+            &vault,
+            &token,
+            &1000i128,
+            &3600u64,
+            &start_time,
+            &(start_time + 10 * 3600),
+            &10000i128,
+        );
+        assert_eq!(result, contract_err_u64(Error::ExceedsLimit));
+
+        // Cancelling one active mandate frees exactly one slot.
+        client.cancel_mandate(&user, &first);
+        create_hourly_mandate(&env, &client, &user, &vault, &token);
+        let result = client.try_create_mandate(
+            &user,
+            &vault,
+            &token,
+            &1000i128,
+            &3600u64,
+            &start_time,
+            &(start_time + 10 * 3600),
+            &10000i128,
+        );
+        assert_eq!(result, contract_err_u64(Error::ExceedsLimit));
+    }
+
+    #[test]
+    fn test_cancel_removes_id_from_user_mandates_storage() {
+        let (env, contract_id, client) = setup_contract();
+        let user = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let token = Address::generate(&env);
+
+        let a = create_hourly_mandate(&env, &client, &user, &vault, &token);
+        let b = create_hourly_mandate(&env, &client, &user, &vault, &token);
+        let c = create_hourly_mandate(&env, &client, &user, &vault, &token);
+
+        client.cancel_mandate(&user, &b);
+        assert_eq!(
+            stored_user_mandates(&env, &contract_id, &user),
+            soroban_sdk::vec![&env, a, c]
+        );
+        // The mandate record itself is kept for history.
+        assert!(!client.get_mandate(&b).is_active);
+
+        client.cancel_mandate(&user, &a);
+        client.cancel_mandate(&user, &c);
+        assert_eq!(stored_user_mandates(&env, &contract_id, &user).len(), 0);
+        assert_eq!(client.get_user_mandates(&user).len(), 0);
+    }
+
+    #[test]
+    fn test_user_locked_out_by_legacy_list_recovers_on_create() {
+        let (env, contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        let user = Address::generate(&env);
+        let vault = Address::generate(&env);
+        let token = Address::generate(&env);
+
+        // State written before this fix: 50 cancelled mandates whose IDs
+        // were never removed from UserMandates.
+        let mut legacy_ids = soroban_sdk::Vec::new(&env);
+        for _ in 0..MAX_MANDATES_PER_USER {
+            let id = create_hourly_mandate(&env, &client, &user, &vault, &token);
+            legacy_ids.push_back(id);
+        }
+        env.as_contract(&contract_id, || {
+            for id in legacy_ids.iter() {
+                let key = DataKey::Mandate(id);
+                let mut mandate: Mandate = env.storage().persistent().get(&key).unwrap();
+                mandate.is_active = false;
+                env.storage().persistent().set(&key, &mandate);
+            }
+            env.storage()
+                .persistent()
+                .set(&DataKey::UserMandates(user.clone()), &legacy_ids);
+        });
+        assert_eq!(client.get_user_mandates(&user).len(), 0);
+
+        let id = create_hourly_mandate(&env, &client, &user, &vault, &token);
+        assert_eq!(
+            stored_user_mandates(&env, &contract_id, &user),
+            soroban_sdk::vec![&env, id]
+        );
+        assert_eq!(client.get_user_mandates(&user), soroban_sdk::vec![&env, id]);
     }
 }
