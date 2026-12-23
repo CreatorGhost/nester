@@ -593,6 +593,13 @@ Emitted when a mandate is paused or resumed.
     {
         mandate_id: u64,
         user: Address,
-        paused: bool
+        paused: bool,
+        next_execution_at: u64 // 0 while paused; after a resume, the first slot at or after the resume time
     }
     ```
+
+### Recurring deposit schedule rules
+- Execution slots sit on the grid `start_at + k * period_secs`; `last_executed_at` is the slot last drawn, so a late first run does not shift the schedule.
+- A late keeper may draw the due slot plus at most `MAX_CATCH_UP_PERIODS` (2) missed slots back to back; older missed slots are skipped.
+- Pausing records `paused_at`. Resuming skips every slot that fell due while paused, so at most one draw is possible right after a resume.
+- Schema version 1 added `Mandate::paused_at`. Mandates stored earlier are upgraded when next loaded; `migrate()` bumps the stored schema version.

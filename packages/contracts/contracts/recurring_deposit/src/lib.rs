@@ -8,7 +8,7 @@ mod test;
 
 use soroban_sdk::{
     contract, contractimpl, contracttype, panic_with_error, symbol_short, Address, BytesN, Env,
-    Symbol, Vec,
+    Map, Symbol, TryFromVal, Val, Vec,
 };
 
 use nester_access_control::{AccessControl, Role};
@@ -21,6 +21,12 @@ use nester_common::{
 pub const MAX_MANDATES_PER_USER: u32 = 50;
 pub const MIN_PERIOD_SECS: u64 = 3600; // 1 hour minimum
 pub const MAX_PERIOD_SECS: u64 = 31536000; // 1 year maximum
+/// How many missed periods a late keeper may still collect, on top of the
+/// one that is currently due. Older missed periods are skipped, not drawn.
+pub const MAX_CATCH_UP_PERIODS: u64 = 2;
+/// Storage schema version. 1 added `Mandate::paused_at`; mandates written
+/// under version 0 are upgraded lazily the first time they are loaded.
+pub const SCHEMA_VERSION: u32 = 1;
 
 // Event topic constants
 const MANDATE: Symbol = symbol_short!("MANDATE");
@@ -47,6 +53,46 @@ pub struct Mandate {
     pub total_drawn: i128,
     pub is_active: bool,
     pub is_paused: bool,
+    /// Ledger timestamp of the latest pause; 0 if never paused.
+    pub paused_at: u64,
+}
+
+/// `Mandate` as stored before schema version 1 (no `paused_at`).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MandateV0 {
+    pub user: Address,
+    pub vault: Address,
+    pub token: Address,
+    pub amount_per_period: i128,
+    pub period_secs: u64,
+    pub start_at: u64,
+    pub expires_at: u64,
+    pub max_total: i128,
+    pub last_executed_at: u64,
+    pub total_drawn: i128,
+    pub is_active: bool,
+    pub is_paused: bool,
+}
+
+impl From<MandateV0> for Mandate {
+    fn from(m: MandateV0) -> Self {
+        Mandate {
+            user: m.user,
+            vault: m.vault,
+            token: m.token,
+            amount_per_period: m.amount_per_period,
+            period_secs: m.period_secs,
+            start_at: m.start_at,
+            expires_at: m.expires_at,
+            max_total: m.max_total,
+            last_executed_at: m.last_executed_at,
+            total_drawn: m.total_drawn,
+            is_active: m.is_active,
+            is_paused: m.is_paused,
+            paused_at: 0,
+        }
+    }
 }
 
 #[contracttype]
@@ -94,6 +140,8 @@ pub struct MandatePausedEventData {
     pub mandate_id: u64,
     pub user: Address,
     pub paused: bool,
+    /// When the mandate can next execute after this change; 0 while paused.
+    pub next_execution_at: u64,
 }
 
 #[contractimpl]
@@ -101,6 +149,7 @@ impl RecurringDepositContract {
     /// Initialize the contract with admin
     pub fn initialize(env: Env, admin: Address) {
         AccessControl::initialize(&env, &admin);
+        Upgrade::init_schema_version(&env, SCHEMA_VERSION);
         env.storage()
             .instance()
             .set(&DataKey::MandateCounter, &0u64);
@@ -174,6 +223,7 @@ impl RecurringDepositContract {
             total_drawn: 0,
             is_active: true,
             is_paused: false,
+            paused_at: 0,
         };
 
         // Store mandate
@@ -214,20 +264,19 @@ impl RecurringDepositContract {
     /// Any caller may execute a due mandate.  The function enforces:
     /// - Mandate must be active and not paused (`InvalidOperation`)
     /// - Current time ≥ `start_at` and < `expires_at` (`TimelockNotReady` / `TimelockExpired`)
-    /// - At least one full `period_secs` has elapsed since the last execution (`TimelockNotReady`)
+    /// - The next schedule slot is due (`TimelockNotReady`)
     /// - `total_drawn + amount_per_period ≤ max_total` (`BudgetExhausted`)
     ///
-    /// Catch-up semantics: `last_executed_at` advances by exactly one period
-    /// per call, so if the executor is late, multiple back-to-back calls are
-    /// needed to fully catch up — no single call ever skips an entire period.
+    /// Schedule: slots sit on the grid `start_at + k * period_secs`, and
+    /// `last_executed_at` records the slot that was last drawn, so a late
+    /// first run does not shift the schedule. Each call draws one slot.
+    /// A late keeper may collect the due slot plus at most
+    /// `MAX_CATCH_UP_PERIODS` missed ones back to back; older missed slots
+    /// are skipped. Slots that fell inside a pause are skipped on resume.
     pub fn execute_mandate(env: Env, caller: Address, user: Address, mandate_id: u64) {
         caller.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = Self::load_mandate(&env, mandate_id);
 
         // Check mandate belongs to user
         if mandate.user != user {
@@ -252,8 +301,9 @@ impl RecurringDepositContract {
             panic_with_error!(&env, Error::TimelockExpired);
         }
 
-        // Check if enough time has passed since last execution
-        if mandate.last_executed_at > 0 && now < mandate.last_executed_at + mandate.period_secs {
+        // Check that the next schedule slot is due (late keepers capped)
+        let slot = Self::next_slot(&mandate, now);
+        if now < slot {
             panic_with_error!(&env, Error::TimelockNotReady);
         }
 
@@ -266,15 +316,8 @@ impl RecurringDepositContract {
         let token_client = soroban_sdk::token::Client::new(&env, &mandate.token);
         token_client.transfer(&mandate.user, &mandate.vault, &mandate.amount_per_period);
 
-        // Update mandate state with catch-up semantics:
-        // advance last_executed_at by exactly one period per call.
-        if mandate.last_executed_at == 0 {
-            mandate.last_executed_at = now;
-        } else {
-            // Advance by exactly one period (catch-up: caller must call again
-            // for each missed period)
-            mandate.last_executed_at += mandate.period_secs;
-        }
+        // Record the slot that was drawn (anchored to the start_at grid).
+        mandate.last_executed_at = slot;
         mandate.total_drawn += mandate.amount_per_period;
 
         // Store updated mandate
@@ -306,11 +349,7 @@ impl RecurringDepositContract {
     pub fn cancel_mandate(env: Env, user: Address, mandate_id: u64) {
         user.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = Self::load_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
@@ -338,15 +377,15 @@ impl RecurringDepositContract {
     /// Pause or resume a mandate.
     ///
     /// Only the mandate owner can pause or resume. Paused mandates fail
-    /// `execute_mandate` with `MandatePaused`.
+    /// `execute_mandate` with `InvalidOperation`.
+    ///
+    /// Pausing records `paused_at`. Resuming skips every slot that fell due
+    /// while paused: the next execution is the first schedule slot at or
+    /// after the resume time, so at most one draw is possible right away.
     pub fn pause_mandate(env: Env, user: Address, mandate_id: u64, paused: bool) {
         user.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = Self::load_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
@@ -356,10 +395,18 @@ impl RecurringDepositContract {
             panic_with_error!(&env, Error::InvalidOperation);
         }
 
+        let now = env.ledger().timestamp();
+        if paused && !mandate.is_paused {
+            mandate.paused_at = now;
+        } else if !paused && mandate.is_paused {
+            Self::skip_paused_slots(&mut mandate, now);
+        }
         mandate.is_paused = paused;
         env.storage()
             .persistent()
             .set(&DataKey::Mandate(mandate_id), &mandate);
+
+        let next_execution_at = Self::compute_next_execution_at(&mandate, now);
 
         // Emit event — topics: (MANDATE, MDT_PAUSE, user)
         emit_event(
@@ -371,6 +418,7 @@ impl RecurringDepositContract {
                 mandate_id,
                 user,
                 paused,
+                next_execution_at,
             },
         );
     }
@@ -382,10 +430,7 @@ impl RecurringDepositContract {
 
     /// Get mandate by ID.
     pub fn get_mandate(env: Env, mandate_id: u64) -> Mandate {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound))
+        Self::load_mandate(&env, mandate_id)
     }
 
     /// Get user's active mandate IDs (bounded to `MAX_MANDATES_PER_USER`).
@@ -399,11 +444,7 @@ impl RecurringDepositContract {
         // Filter to only return active mandates
         let mut active_mandates = Vec::new(&env);
         for mandate_id in user_mandates.iter() {
-            if let Some(mandate) = env
-                .storage()
-                .persistent()
-                .get::<_, Mandate>(&DataKey::Mandate(mandate_id))
-            {
+            if let Some(mandate) = Self::try_load_mandate(&env, mandate_id) {
                 if mandate.is_active {
                     active_mandates.push_back(mandate_id);
                 }
@@ -415,38 +456,18 @@ impl RecurringDepositContract {
 
     /// Calculate the next timestamp at which a mandate may be executed.
     ///
-    /// Returns 0 if the mandate is inactive, paused, or has expired.
+    /// Returns the schedule slot `execute_mandate` would draw next (it may be
+    /// in the past when the keeper is late, already capped by
+    /// `MAX_CATCH_UP_PERIODS`). Returns 0 if the mandate is inactive, paused,
+    /// or has no slot left before `expires_at`.
     pub fn next_execution_at(env: Env, user: Address, mandate_id: u64) -> u64 {
-        let mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mandate = Self::load_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
         }
 
-        if !mandate.is_active || mandate.is_paused {
-            return 0; // Cannot execute
-        }
-
-        let now = env.ledger().timestamp();
-
-        if now < mandate.start_at {
-            return mandate.start_at;
-        }
-
-        if mandate.last_executed_at == 0 {
-            return mandate.start_at;
-        }
-
-        let next = mandate.last_executed_at + mandate.period_secs;
-        if next >= mandate.expires_at {
-            return 0; // Expired
-        }
-
-        next
+        Self::compute_next_execution_at(&mandate, env.ledger().timestamp())
     }
 
     // -----------------------------------------------------------------------
@@ -500,7 +521,91 @@ impl RecurringDepositContract {
         Upgrade::get_schema_version(&env)
     }
 
+    /// Bumps the schema version to `SCHEMA_VERSION` (idempotent). Mandates
+    /// stored under an older version are upgraded lazily when next loaded,
+    /// since persistent entries cannot be enumerated on-chain.
+    pub fn migrate(env: Env) -> u32 {
+        let current = Upgrade::get_schema_version(&env);
+        if current < SCHEMA_VERSION {
+            Upgrade::set_schema_version(&env, SCHEMA_VERSION);
+            SCHEMA_VERSION
+        } else {
+            current
+        }
+    }
+
     pub fn version(env: Env) -> soroban_sdk::String {
         soroban_sdk::String::from_str(&env, env!("CARGO_PKG_VERSION"))
+    }
+}
+
+impl RecurringDepositContract {
+    fn load_mandate(env: &Env, mandate_id: u64) -> Mandate {
+        Self::try_load_mandate(env, mandate_id)
+            .unwrap_or_else(|| panic_with_error!(env, Error::StrategyNotFound))
+    }
+
+    /// Loads a mandate, upgrading one stored before `paused_at` existed.
+    fn try_load_mandate(env: &Env, mandate_id: u64) -> Option<Mandate> {
+        let raw: Val = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Mandate(mandate_id))?;
+        let fields = Map::<Symbol, Val>::try_from_val(env, &raw)
+            .unwrap_or_else(|_| panic_with_error!(env, Error::InvalidOperation));
+        let mandate = if fields.contains_key(symbol_short!("paused_at")) {
+            Mandate::try_from_val(env, &raw)
+                .unwrap_or_else(|_| panic_with_error!(env, Error::InvalidOperation))
+        } else {
+            MandateV0::try_from_val(env, &raw)
+                .unwrap_or_else(|_| panic_with_error!(env, Error::InvalidOperation))
+                .into()
+        };
+        Some(mandate)
+    }
+
+    /// The schedule slot the next execution draws at time `now`. Slots sit
+    /// on the grid `start_at + k * period_secs`. When more than
+    /// `1 + MAX_CATCH_UP_PERIODS` slots are due, the oldest are skipped.
+    fn next_slot(mandate: &Mandate, now: u64) -> u64 {
+        let period = mandate.period_secs;
+        let mut slot = if mandate.last_executed_at == 0 {
+            mandate.start_at
+        } else {
+            mandate.last_executed_at + period
+        };
+        if now >= slot {
+            let due = (now - slot) / period + 1;
+            if due > 1 + MAX_CATCH_UP_PERIODS {
+                slot += (due - 1 - MAX_CATCH_UP_PERIODS) * period;
+            }
+        }
+        slot
+    }
+
+    /// On resume: move the schedule past every slot that fell due while the
+    /// mandate was paused, so the next slot is the first one at or after `now`.
+    fn skip_paused_slots(mandate: &mut Mandate, now: u64) {
+        let period = mandate.period_secs;
+        let next = if mandate.last_executed_at == 0 {
+            mandate.start_at
+        } else {
+            mandate.last_executed_at + period
+        };
+        if now > next {
+            let skipped = (now - next).div_ceil(period);
+            mandate.last_executed_at = next + skipped * period - period;
+        }
+    }
+
+    fn compute_next_execution_at(mandate: &Mandate, now: u64) -> u64 {
+        if !mandate.is_active || mandate.is_paused {
+            return 0; // Cannot execute
+        }
+        let next = Self::next_slot(mandate, now);
+        if next >= mandate.expires_at {
+            return 0; // Expired
+        }
+        next
     }
 }
