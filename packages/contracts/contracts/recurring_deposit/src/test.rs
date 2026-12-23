@@ -1,9 +1,14 @@
 #![allow(clippy::module_inception)]
 #[cfg(test)]
 mod test {
-    use crate::{RecurringDepositContract, RecurringDepositContractClient};
+    use crate::{
+        DataKey, RecurringDepositContract, RecurringDepositContractClient, MAX_PERIOD_LEDGERS,
+        MAX_PERIOD_SECS, TTL_EXTEND_TO,
+    };
     use nester_common::ContractError as Error;
     use nester_test_utils::harness::NesterHarness;
+    use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+    use soroban_sdk::token::TokenClient;
     use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Address, Env, InvokeError};
 
     fn setup_contract() -> (Env, Address, RecurringDepositContractClient<'static>) {
@@ -484,5 +489,233 @@ mod test {
             &5000i128,
         );
         assert_eq!(result, contract_err_u64(Error::InvalidAmount));
+    }
+
+    // -----------------------------------------------------------------------
+    // Storage TTL (issue #1858)
+    // -----------------------------------------------------------------------
+
+    const DAY_SECS: u64 = 86_400;
+    const LEDGERS_PER_DAY: u32 = 17_280; // 5 s ledgers
+
+    /// TTLs (ledgers left) of the mandate entry, the user's mandate index and
+    /// the contract instance.
+    fn ttls(env: &Env, contract_id: &Address, user: &Address, mandate_id: u64) -> (u32, u32, u32) {
+        env.as_contract(contract_id, || {
+            let p = env.storage().persistent();
+            (
+                p.get_ttl(&DataKey::Mandate(mandate_id)),
+                p.get_ttl(&DataKey::UserMandates(user.clone())),
+                env.storage().instance().get_ttl(),
+            )
+        })
+    }
+
+    /// Advance ledger sequence and time by `days`, in 5-day steps. At each
+    /// step the token contract is read for `user` and `vault` so the token's
+    /// own entries stay live; the recurring-deposit contract is not touched.
+    fn advance_days_keeping_token_live(
+        env: &Env,
+        token: &Address,
+        user: &Address,
+        vault: &Address,
+        days: u32,
+    ) {
+        let token_client = TokenClient::new(env, token);
+        let mut left = days;
+        while left > 0 {
+            let step = left.min(5);
+            env.ledger().with_mut(|li| {
+                li.sequence_number += step * LEDGERS_PER_DAY;
+                li.timestamp += step as u64 * DAY_SECS;
+            });
+            token_client.balance(user);
+            token_client.balance(vault);
+            left -= step;
+        }
+    }
+
+    #[test]
+    fn test_create_extends_mandate_index_and_instance_ttl() {
+        let (env, contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        let user = Address::generate(&env);
+        let id = client.create_mandate(
+            &user,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &1000i128,
+            &(30 * DAY_SECS),
+            &1000u64,
+            &(1000 + 2 * MAX_PERIOD_SECS),
+            &100_000i128,
+        );
+
+        // Default test network: max_entry_ttl 6,312,000 ledgers, so entries
+        // are clamped there, still above one year of ledgers.
+        let (m, idx, inst) = ttls(&env, &contract_id, &user, id);
+        for ttl in [m, idx, inst] {
+            assert!(ttl >= MAX_PERIOD_LEDGERS, "ttl {ttl} below one year");
+        }
+    }
+
+    #[test]
+    fn test_monthly_mandate_executes_after_gap_beyond_default_ttl() {
+        let (harness, contract_id, client) = setup_with_harness();
+        let env = &harness.env;
+        env.budget().reset_unlimited();
+        let user = harness.create_user();
+        let vault = harness.vault_id.clone();
+        let token = harness.deposit_token_id.clone();
+        harness.mint_deposit_tokens(&user, 100_000);
+
+        let start = env.ledger().timestamp();
+        let id = client.create_mandate(
+            &user,
+            &vault,
+            &token,
+            &1000i128,
+            &(30 * DAY_SECS),
+            &start,
+            &(start + MAX_PERIOD_SECS),
+            &100_000i128,
+        );
+        client.execute_mandate(&user, &user, &id);
+
+        // 61 days is ~1M ledgers, far past the 4,096-ledger minimum TTL an
+        // entry gets when it is written without an extension.
+        advance_days_keeping_token_live(env, &token, &user, &vault, 61);
+        client.execute_mandate(&user, &user, &id);
+        assert_eq!(client.get_mandate(&id).total_drawn, 2000);
+        assert_eq!(client.get_user_mandates(&user).len(), 1);
+
+        let (m, idx, inst) = ttls(env, &contract_id, &user, id);
+        for ttl in [m, idx, inst] {
+            assert!(ttl >= MAX_PERIOD_LEDGERS);
+        }
+    }
+
+    #[test]
+    fn test_yearly_mandate_survives_13_month_gap() {
+        let (harness, contract_id, client) = setup_with_harness();
+        let env = &harness.env;
+        env.budget().reset_unlimited();
+        // A network whose max_entry_ttl allows the full TTL_EXTEND_TO.
+        env.ledger()
+            .with_mut(|li| li.max_entry_ttl = TTL_EXTEND_TO + 1);
+        let user = harness.create_user();
+        let vault = harness.vault_id.clone();
+        let token = harness.deposit_token_id.clone();
+        harness.mint_deposit_tokens(&user, 100_000);
+
+        let start = env.ledger().timestamp();
+        let id = client.create_mandate(
+            &user,
+            &vault,
+            &token,
+            &1000i128,
+            &MAX_PERIOD_SECS,
+            &start,
+            &(start + 3 * MAX_PERIOD_SECS),
+            &100_000i128,
+        );
+        client.execute_mandate(&user, &user, &id);
+        let (m, _, _) = ttls(env, &contract_id, &user, id);
+        assert_eq!(m, TTL_EXTEND_TO);
+
+        // 13 months (390 days) without touching the contract.
+        advance_days_keeping_token_live(env, &token, &user, &vault, 390);
+        client.execute_mandate(&user, &user, &id);
+        assert_eq!(client.get_mandate(&id).total_drawn, 2000);
+        assert_eq!(
+            client.next_execution_at(&user, &id),
+            start + 2 * MAX_PERIOD_SECS
+        );
+    }
+
+    #[test]
+    fn test_reads_and_state_changes_renew_ttl() {
+        let (env, contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        let user = Address::generate(&env);
+        let id = client.create_mandate(
+            &user,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &1000i128,
+            &(30 * DAY_SECS),
+            &1000u64,
+            &(1000 + 2 * MAX_PERIOD_SECS),
+            &100_000i128,
+        );
+        let (full, _, _) = ttls(&env, &contract_id, &user, id);
+
+        let age = |days: u32| {
+            env.ledger()
+                .with_mut(|li| li.sequence_number += days * LEDGERS_PER_DAY);
+        };
+
+        age(10);
+        client.get_mandate(&id);
+        assert_eq!(ttls(&env, &contract_id, &user, id).0, full);
+
+        age(10);
+        client.next_execution_at(&user, &id);
+        assert_eq!(ttls(&env, &contract_id, &user, id).0, full);
+
+        age(10);
+        client.get_user_mandates(&user);
+        assert_eq!(ttls(&env, &contract_id, &user, id).1, full);
+
+        age(10);
+        client.pause_mandate(&user, &id, &true);
+        assert_eq!(ttls(&env, &contract_id, &user, id), (full, full, full));
+
+        age(10);
+        client.resume_mandate(&user, &id);
+        assert_eq!(ttls(&env, &contract_id, &user, id), (full, full, full));
+
+        age(10);
+        client.cancel_mandate(&user, &id);
+        let (m, _, inst) = ttls(&env, &contract_id, &user, id);
+        assert_eq!((m, inst), (full, full));
+    }
+
+    #[test]
+    fn test_extend_mandate_ttl_is_permissionless_keeper_renewal() {
+        let (env, contract_id, client) = setup_contract();
+        env.budget().reset_unlimited();
+        // A network whose max_entry_ttl (~60 days) is shorter than a year.
+        let max_ttl = 60 * LEDGERS_PER_DAY;
+        env.ledger().with_mut(|li| li.max_entry_ttl = max_ttl);
+        let user = Address::generate(&env);
+        let id = client.create_mandate(
+            &user,
+            &Address::generate(&env),
+            &Address::generate(&env),
+            &1000i128,
+            &MAX_PERIOD_SECS,
+            &1000u64,
+            &(1000 + 2 * MAX_PERIOD_SECS),
+            &100_000i128,
+        );
+        // Clamped to the network maximum.
+        let (m, idx, _) = ttls(&env, &contract_id, &user, id);
+        assert_eq!((m, idx), (max_ttl - 1, max_ttl - 1));
+
+        // 50 days later only 10 days are left; any caller can renew.
+        env.ledger()
+            .with_mut(|li| li.sequence_number += 50 * LEDGERS_PER_DAY);
+        let (m, idx, _) = ttls(&env, &contract_id, &user, id);
+        assert_eq!(
+            (m, idx),
+            (10 * LEDGERS_PER_DAY - 1, 10 * LEDGERS_PER_DAY - 1)
+        );
+        env.set_auths(&[]);
+        client.extend_mandate_ttl(&id);
+        let (m, idx, inst) = ttls(&env, &contract_id, &user, id);
+        assert_eq!((m, idx), (max_ttl - 1, max_ttl - 1));
+        assert!(inst >= max_ttl - 1);
+        assert!(client.try_extend_mandate_ttl(&999).is_err());
     }
 }

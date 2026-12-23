@@ -22,6 +22,27 @@ pub const MAX_MANDATES_PER_USER: u32 = 50;
 pub const MIN_PERIOD_SECS: u64 = 3600; // 1 hour minimum
 pub const MAX_PERIOD_SECS: u64 = 31536000; // 1 year maximum
 
+/// Nominal ledger close time used to size TTLs in ledgers.
+pub const LEDGER_CLOSE_SECS: u32 = 5;
+/// `MAX_PERIOD_SECS` expressed in ledgers (6,307,200, ~365 days).
+pub const MAX_PERIOD_LEDGERS: u32 = (MAX_PERIOD_SECS / LEDGER_CLOSE_SECS as u64) as u32;
+/// Remaining-TTL floor: any access that finds an entry (mandate, user index or
+/// instance) with this many ledgers or fewer left extends it. It is one full
+/// `MAX_PERIOD_SECS` plus ~7 days, so after any call the entry outlives the
+/// longest gap between two executions.
+pub const TTL_THRESHOLD: u32 = MAX_PERIOD_LEDGERS + 120_960;
+/// Target TTL on extension: `MAX_PERIOD_SECS` plus ~30 days (~395 days).
+/// The host clamps persistent and instance entries to the network's
+/// `max_entry_ttl`; see `STORAGE_TTL_STRATEGY.md` §3.5 for what that means for
+/// yearly mandates.
+pub const TTL_EXTEND_TO: u32 = MAX_PERIOD_LEDGERS + 518_400;
+
+// Compile-time checks: an extension always covers the longest period, and
+// `extend_ttl` requires threshold <= extend_to.
+const _: () = assert!(MAX_PERIOD_LEDGERS as u64 * LEDGER_CLOSE_SECS as u64 == MAX_PERIOD_SECS);
+const _: () = assert!(TTL_THRESHOLD > MAX_PERIOD_LEDGERS);
+const _: () = assert!(TTL_THRESHOLD <= TTL_EXTEND_TO);
+
 // Event topic constants
 const MANDATE: Symbol = symbol_short!("MANDATE");
 const MDT_CRTD: Symbol = symbol_short!("MDT_CRTD");
@@ -55,6 +76,49 @@ pub enum DataKey {
     MandateCounter,
     Mandate(u64),
     UserMandates(Address),
+}
+
+// ---------------------------------------------------------------------------
+// Storage TTL helpers (issue #1858)
+// ---------------------------------------------------------------------------
+
+fn bump_instance(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+fn bump_persistent(env: &Env, key: &DataKey) {
+    env.storage()
+        .persistent()
+        .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
+}
+
+/// Read a mandate and extend its TTL. Panics with `StrategyNotFound` if absent.
+fn read_mandate(env: &Env, mandate_id: u64) -> Mandate {
+    let key = DataKey::Mandate(mandate_id);
+    let mandate: Mandate = env
+        .storage()
+        .persistent()
+        .get(&key)
+        .unwrap_or_else(|| panic_with_error!(env, Error::StrategyNotFound));
+    bump_persistent(env, &key);
+    mandate
+}
+
+/// Store a mandate and extend its TTL.
+fn write_mandate(env: &Env, mandate_id: u64, mandate: &Mandate) {
+    let key = DataKey::Mandate(mandate_id);
+    env.storage().persistent().set(&key, mandate);
+    bump_persistent(env, &key);
+}
+
+/// Extend the user's mandate index, if it exists.
+fn bump_user_mandates(env: &Env, user: &Address) {
+    let key = DataKey::UserMandates(user.clone());
+    if env.storage().persistent().has(&key) {
+        bump_persistent(env, &key);
+    }
 }
 
 #[contracttype]
@@ -104,6 +168,7 @@ impl RecurringDepositContract {
         env.storage()
             .instance()
             .set(&DataKey::MandateCounter, &0u64);
+        bump_instance(&env);
     }
 
     /// Create a new recurring deposit mandate.
@@ -177,9 +242,7 @@ impl RecurringDepositContract {
         };
 
         // Store mandate
-        env.storage()
-            .persistent()
-            .set(&DataKey::Mandate(mandate_counter), &mandate);
+        write_mandate(&env, mandate_counter, &mandate);
 
         // Update user's mandate list
         let mut updated_mandates = user_mandates;
@@ -187,6 +250,8 @@ impl RecurringDepositContract {
         env.storage()
             .persistent()
             .set(&DataKey::UserMandates(user.clone()), &updated_mandates);
+        bump_user_mandates(&env, &user);
+        bump_instance(&env);
 
         // Emit event — topics: (MANDATE, MDT_CRTD, user)
         emit_event(
@@ -223,11 +288,7 @@ impl RecurringDepositContract {
     pub fn execute_mandate(env: Env, caller: Address, user: Address, mandate_id: u64) {
         caller.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = read_mandate(&env, mandate_id);
 
         // Check mandate belongs to user
         if mandate.user != user {
@@ -278,9 +339,9 @@ impl RecurringDepositContract {
         mandate.total_drawn += mandate.amount_per_period;
 
         // Store updated mandate
-        env.storage()
-            .persistent()
-            .set(&DataKey::Mandate(mandate_id), &mandate);
+        write_mandate(&env, mandate_id, &mandate);
+        bump_user_mandates(&env, &user);
+        bump_instance(&env);
 
         // Emit event — topics: (MANDATE, MDT_EXEC, user)
         emit_event(
@@ -306,11 +367,7 @@ impl RecurringDepositContract {
     pub fn cancel_mandate(env: Env, user: Address, mandate_id: u64) {
         user.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = read_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
@@ -321,9 +378,8 @@ impl RecurringDepositContract {
         }
 
         mandate.is_active = false;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Mandate(mandate_id), &mandate);
+        write_mandate(&env, mandate_id, &mandate);
+        bump_instance(&env);
 
         // Emit event — topics: (MANDATE, MDT_CANC, user)
         emit_event(
@@ -342,11 +398,7 @@ impl RecurringDepositContract {
     pub fn pause_mandate(env: Env, user: Address, mandate_id: u64, paused: bool) {
         user.require_auth();
 
-        let mut mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mut mandate = read_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
@@ -357,9 +409,9 @@ impl RecurringDepositContract {
         }
 
         mandate.is_paused = paused;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Mandate(mandate_id), &mandate);
+        write_mandate(&env, mandate_id, &mandate);
+        bump_user_mandates(&env, &user);
+        bump_instance(&env);
 
         // Emit event — topics: (MANDATE, MDT_PAUSE, user)
         emit_event(
@@ -382,10 +434,20 @@ impl RecurringDepositContract {
 
     /// Get mandate by ID.
     pub fn get_mandate(env: Env, mandate_id: u64) -> Mandate {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound))
+        read_mandate(&env, mandate_id)
+    }
+
+    /// Extend the TTL of a mandate, its owner's mandate index and the
+    /// contract instance (permissionless).
+    ///
+    /// Every create, execute, pause, resume, cancel and read already does
+    /// this. This entry point is for a keeper on networks whose
+    /// `max_entry_ttl` is shorter than the mandate's period, so a mandate
+    /// that is not executed for a long time is not archived.
+    pub fn extend_mandate_ttl(env: Env, mandate_id: u64) {
+        let mandate = read_mandate(&env, mandate_id);
+        bump_user_mandates(&env, &mandate.user);
+        bump_instance(&env);
     }
 
     /// Get user's active mandate IDs (bounded to `MAX_MANDATES_PER_USER`).
@@ -395,6 +457,7 @@ impl RecurringDepositContract {
             .persistent()
             .get(&DataKey::UserMandates(user.clone()))
             .unwrap_or(Vec::new(&env));
+        bump_user_mandates(&env, &user);
 
         // Filter to only return active mandates
         let mut active_mandates = Vec::new(&env);
@@ -417,11 +480,7 @@ impl RecurringDepositContract {
     ///
     /// Returns 0 if the mandate is inactive, paused, or has expired.
     pub fn next_execution_at(env: Env, user: Address, mandate_id: u64) -> u64 {
-        let mandate: Mandate = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Mandate(mandate_id))
-            .unwrap_or_else(|| panic_with_error!(&env, Error::StrategyNotFound));
+        let mandate = read_mandate(&env, mandate_id);
 
         if mandate.user != user {
             panic_with_error!(&env, Error::Unauthorized);
@@ -455,10 +514,12 @@ impl RecurringDepositContract {
 
     pub fn grant_role(env: Env, grantor: Address, grantee: Address, role: Role) {
         AccessControl::grant_role(&env, &grantor, &grantee, role);
+        bump_instance(&env);
     }
 
     pub fn revoke_role(env: Env, revoker: Address, target: Address, role: Role) {
         AccessControl::revoke_role(&env, &revoker, &target, role);
+        bump_instance(&env);
     }
 
     pub fn has_role(env: Env, account: Address, role: Role) -> bool {
@@ -467,10 +528,12 @@ impl RecurringDepositContract {
 
     pub fn transfer_admin(env: Env, current_admin: Address, new_admin: Address) {
         AccessControl::transfer_admin(&env, &current_admin, &new_admin);
+        bump_instance(&env);
     }
 
     pub fn accept_admin(env: Env, new_admin: Address) {
         AccessControl::accept_admin(&env, &new_admin);
+        bump_instance(&env);
     }
 
     // -----------------------------------------------------------------------
@@ -480,16 +543,19 @@ impl RecurringDepositContract {
     pub fn propose_upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
         admin.require_auth();
         Upgrade::propose_upgrade(&env, &admin, new_wasm_hash, 0, u64::MAX);
+        bump_instance(&env);
     }
 
     pub fn execute_upgrade(env: Env, admin: Address, wasm_hash: BytesN<32>) {
         admin.require_auth();
+        bump_instance(&env);
         Upgrade::execute_upgrade(&env, &admin, wasm_hash);
     }
 
     pub fn cancel_upgrade(env: Env, admin: Address) {
         admin.require_auth();
         Upgrade::cancel_upgrade(&env, &admin);
+        bump_instance(&env);
     }
 
     pub fn get_pending_upgrade(env: Env) -> Option<PendingUpgrade> {

@@ -29,6 +29,8 @@ and the TTL extension behaviour that is **actually implemented**.
 | **`ReferralContract`** | Referrer, CountedTowardCap, ReferredCount, RewardBalance, LifetimeReward | `Persistent` | Per-address entries renew on reads and writes; global configuration/budget remain in instance storage |
 | **`NesterContract`** | `DataKey::Version`, admin state | `Instance` | |
 | **`AllocationStrategyContract`** | Allocation weights | `Instance` | |
+| **`RecurringDepositContract`** | `Mandate(id)`, `UserMandates(user)` | `Persistent` | Renewed on every read and write; see §3.5 |
+| **`RecurringDepositContract`** | `MandateCounter`, admin / role / upgrade state | `Instance` | Renewed on every state-changing call; see §3.5 |
 
 ---
 
@@ -107,6 +109,40 @@ deployed before #1470 keep balances in instance storage, so this layout needs
 a fresh vault_token deployment. Nothing migrates the old entries: shares held
 in an existing testnet token stay in that token at its old address, and the
 new token starts with no holders.
+
+
+### 3.5 recurring_deposit mandates (issue #1858)
+
+A mandate can run once a year (`MAX_PERIOD_SECS` = 31,536,000 s), so its
+entries must outlive the longest gap between two executions. The constants
+live in `recurring_deposit/src/lib.rs`:
+
+| Constant | Value | Meaning |
+| :--- | :--- | :--- |
+| `MAX_PERIOD_LEDGERS` | 6,307,200 | `MAX_PERIOD_SECS` at 5 s per ledger (~365 days) |
+| `TTL_THRESHOLD` | 6,428,160 | One year + ~7 days. An entry with this many ledgers or fewer left is extended |
+| `TTL_EXTEND_TO` | 6,825,600 | One year + ~30 days (~395 days) |
+
+- **Persistent entries.** `Mandate(id)` is extended after every write
+  (`create_mandate`, `execute_mandate`, `pause_mandate` / `resume_mandate`,
+  `cancel_mandate`) and on every read (`get_mandate`, `next_execution_at`,
+  `execute_mandate`). `UserMandates(user)` is extended on create, execute,
+  pause/resume and `get_user_mandates`.
+- **Instance storage** (mandate counter, admin, roles, pending upgrade) is
+  extended by every state-changing entry point, including the access-control
+  and upgrade calls.
+- **Keeper renewal.** `extend_mandate_ttl(mandate_id)` is permissionless and
+  renews the mandate, its owner's index and the instance.
+- **Network clamp.** The host clamps persistent and instance extensions to
+  the network's `max_entry_ttl`. Where that is shorter than a year, a yearly
+  mandate executed only once a year can still be archived between runs; the
+  keeper should call `extend_mandate_ttl` for each active mandate at least
+  once per `max_entry_ttl`. Where `max_entry_ttl` allows the full
+  `TTL_EXTEND_TO`, no keeper call is needed.
+- **Tests** (`recurring_deposit/src/test.rs`): a monthly mandate executes
+  after a 61-day gap (far past the 4,096-ledger default TTL), a yearly mandate
+  executes after a 13-month gap, reads and state changes renew TTLs, and
+  `extend_mandate_ttl` renews entries clamped by a short `max_entry_ttl`.
 
 ---
 
